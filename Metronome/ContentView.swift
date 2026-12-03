@@ -4,10 +4,15 @@ import SwiftUI
 /// Main SwiftUI interface for the fixed-size metronome window.
 ///
 /// The view is intentionally stateless beyond its observed model. All tempo,
-/// playback, beat pulse, and option changes flow through `MetronomeModel`.
+/// time signature, playback, beat position, and option changes flow through
+/// `MetronomeModel`.
 struct ContentView: View {
     /// Shared model that drives UI state and user actions.
     @ObservedObject var model: MetronomeModel
+
+    /// Called when the time signature on the LCD is clicked, so the app can
+    /// show the time signature menu.
+    let onTimeSignatureClick: () -> Void
 
     /// Builds the metronome controls: tempo nudges, LCD display, quick tempos,
     /// start/stop button, and keyboard shortcuts.
@@ -21,7 +26,12 @@ struct ContentView: View {
                         model.decrementBPM()
                     }
 
-                    LCDDisplay(value: model.bpm, beatPulse: model.beatPulse)
+                    LCDDisplay(
+                        value: model.bpm,
+                        timeSignature: model.timeSignature,
+                        currentBeat: model.currentBeat,
+                        onTimeSignatureClick: onTimeSignatureClick
+                    )
 
                     NudgeButton(symbol: "+", accessibilityLabel: "Increase tempo") {
                         model.incrementBPM()
@@ -58,16 +68,22 @@ struct ContentView: View {
     }
 }
 
-/// LCD-style tempo display with a small beat indicator.
+/// LCD-style tempo display with the time signature and a row of beat dots.
 private struct LCDDisplay: View {
     /// Tempo value shown in the display.
     let value: Int
 
-    /// Whether the beat indicator should appear lit for the current frame.
-    let beatPulse: Bool
+    /// Time signature shown beside the tempo and used for the beat dots.
+    let timeSignature: TimeSignature
 
-    /// Draws the layered LCD background, static labels, beat indicator, and
-    /// seven-segment-style tempo value.
+    /// Zero-based beat whose dot is lit, or `nil` when no dot should be lit.
+    let currentBeat: Int?
+
+    /// Called when the time signature is clicked.
+    let onTimeSignatureClick: () -> Void
+
+    /// Draws the layered LCD background, static labels, beat dots, time
+    /// signature, and seven-segment-style tempo value.
     var body: some View {
         ZStack(alignment: .top) {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -96,19 +112,15 @@ private struct LCDDisplay: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            HStack {
+            HStack(spacing: 0) {
                 lcdLabel("TEMPO")
-                Spacer()
+                Spacer(minLength: 8)
+                BeatDots(timeSignature: timeSignature, currentBeat: currentBeat)
+                Spacer(minLength: 8)
                 lcdLabel("BPM")
             }
             .padding(.horizontal, 12)
             .padding(.top, 6)
-
-            Circle()
-                .fill(Design.lcdMark.opacity(beatPulse ? 0.85 : 0.18))
-                .frame(width: 7, height: 7)
-                .padding(.top, 7)
-                .animation(.easeOut(duration: 0.06), value: beatPulse)
 
             VStack {
                 Spacer().frame(height: 28)
@@ -123,6 +135,9 @@ private struct LCDDisplay: View {
                 .lineSpacing(0)
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.trailing, 4)
+                .overlay(alignment: .leading) {
+                    TimeSignatureButton(signature: timeSignature, action: onTimeSignatureClick)
+                }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 22)
@@ -139,6 +154,102 @@ private struct LCDDisplay: View {
             .font(.system(size: 9, weight: .bold))
             .tracking(1.2)
             .foregroundStyle(Design.lcdMark.opacity(0.55))
+    }
+}
+
+/// Row of LCD dots, one per beat in the bar, with the current beat lit.
+///
+/// Beat one uses the largest dot. In 6/8, 9/8, and 12/8 the first dot of each
+/// later three-beat group is slightly larger and set apart from the previous
+/// group.
+private struct BeatDots: View {
+    /// Time signature that sets the number and grouping of dots.
+    let timeSignature: TimeSignature
+
+    /// Zero-based beat whose dot is lit, or `nil` when every dot is idle.
+    let currentBeat: Int?
+
+    /// Draws the dots for one bar.
+    var body: some View {
+        HStack(spacing: 3.5) {
+            ForEach(0..<timeSignature.beatsPerBar, id: \.self) { beat in
+                let accent = timeSignature.accent(forBeat: beat)
+
+                Circle()
+                    .fill(Design.lcdMark.opacity(beat == currentBeat ? 0.85 : 0.18))
+                    .frame(width: dotSize(for: accent), height: dotSize(for: accent))
+                    .padding(.leading, accent == .groupStart ? 3.5 : 0)
+            }
+        }
+        .frame(height: 8)
+        .animation(.easeOut(duration: 0.06), value: currentBeat)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    /// Diameter of a beat dot.
+    ///
+    /// - Parameter accent: Accent level of the dot's beat.
+    /// - Returns: Dot diameter in points.
+    private func dotSize(for accent: BeatAccent) -> CGFloat {
+        switch accent {
+        case .downbeat: 8
+        case .groupStart: 6.5
+        case .regular: 5.5
+        }
+    }
+
+    /// VoiceOver description of the current position in the bar.
+    private var accessibilityText: String {
+        guard let currentBeat else {
+            return "\(timeSignature.beatsPerBar) beats per bar"
+        }
+
+        return "Beat \(currentBeat + 1) of \(timeSignature.beatsPerBar)"
+    }
+}
+
+/// Stacked seven-segment time signature on the LCD.
+///
+/// Clicking it asks the app to show the time signature menu.
+private struct TimeSignatureButton: View {
+    /// Time signature to display.
+    let signature: TimeSignature
+
+    /// Action to run when the time signature is clicked.
+    let action: () -> Void
+
+    /// Draws the upper number above the lower number, like a printed score.
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                lcdNumber(signature.beatsPerBar)
+                lcdNumber(signature.noteValue)
+            }
+            .frame(width: 44, height: 56)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pointerStyle(.link)
+        .help("Time Signature")
+        .accessibilityLabel("Time signature \(signature.title)")
+    }
+
+    /// Renders a number with faint unlit segments behind it, matching the
+    /// tempo digits.
+    ///
+    /// - Parameter number: Number to render.
+    /// - Returns: Styled seven-segment number.
+    private func lcdNumber(_ number: Int) -> some View {
+        let text = String(number)
+
+        return ZStack {
+            Text(String(repeating: "8", count: text.count))
+                .foregroundStyle(Design.lcdGhost)
+            Text(text)
+                .foregroundStyle(Design.lcdLive)
+        }
+        .font(.custom("DSEG7Classic-Bold", size: 20))
     }
 }
 

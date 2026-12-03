@@ -13,7 +13,9 @@ EZ Metronome is a small native macOS metronome built with AppKit, SwiftUI, and A
 - Space toggles start/stop.
 - Up/down arrows increment and decrement tempo.
 - Audio clicks are generated at runtime with `AVAudioEngine` and scheduled on an `AVAudioPlayerNode`.
-- The first beat of each four-beat group can be accented from `Options > Accent First Beat`.
+- Time signatures: 2/4, 3/4, 4/4 (default), 5/4, 6/8, 7/8, 9/8, and 12/8. Click the time signature on the LCD or use `Options > Time Signature` to change it. Each click is one beat of the signature, so x/8 signatures click on every eighth note and the BPM value counts clicks per minute.
+- A row of dots on the LCD shows the position in the bar: the dot for the current beat lights up with each click, and beat one has the largest dot.
+- Beat one of each bar can be accented with a higher click from `Options > Accent First Beat`. In 6/8, 9/8, and 12/8 the first beat of each later three-beat group gets a softer accent too.
 - The app menu includes standard application actions such as hide, quit and version information.
 
 ## Project Layout
@@ -26,6 +28,7 @@ EZ Metronome is a small native macOS metronome built with AppKit, SwiftUI, and A
 |   |-- ContentView.swift         SwiftUI controls and keyboard handling
 |   |-- MetronomeModel.swift      Main UI/audio state model
 |   |-- MetronomeAudioEngine.swift Runtime click synthesis and beat scheduling
+|   |-- TimeSignature.swift       Supported time signatures and beat accents
 |   |-- DesignTokens.swift        Shared layout, tempo, and color constants
 |   |-- FontRegistrar.swift       Runtime registration for the bundled LCD font
 |   |-- WindowConfigurator.swift  Reusable AppKit window configuration helper

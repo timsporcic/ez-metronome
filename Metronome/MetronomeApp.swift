@@ -30,7 +30,8 @@ private enum MetronomeMain {
 /// bar, and hosts the SwiftUI content in a fixed-size `NSWindow`.
 @MainActor
 private final class MetronomeAppDelegate: NSObject, NSApplicationDelegate {
-    /// Shared source of truth for tempo, run state, beat pulse, and options.
+    /// Shared source of truth for tempo, time signature, run state, beat
+    /// position, and options.
     private let model = MetronomeModel()
 
     /// Strong reference to the main application window.
@@ -84,9 +85,13 @@ private final class MetronomeAppDelegate: NSObject, NSApplicationDelegate {
             defer: false
         )
         let fixedFrameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
+        let menuController = self.menuController
+        let contentView = ContentView(model: model) {
+            menuController.popUpTimeSignatureMenu()
+        }
 
         window.title = "EZ Metronome"
-        window.contentViewController = NSHostingController(rootView: ContentView(model: model))
+        window.contentViewController = NSHostingController(rootView: contentView)
         window.setContentSize(contentSize)
         window.minSize = fixedFrameSize
         window.maxSize = fixedFrameSize
@@ -189,18 +194,57 @@ private final class MetronomeMenuController: NSObject {
     private func optionsMenuItem() -> NSMenuItem {
         let item = NSMenuItem()
         let menu = NSMenu(title: "Options")
+        let timeSignatureItem = NSMenuItem(title: "Time Signature", action: nil, keyEquivalent: "")
         let accentItem = NSMenuItem(
             title: "Accent First Beat",
             action: #selector(toggleAccentFirstBeat),
             keyEquivalent: ""
         )
 
+        timeSignatureItem.submenu = makeTimeSignatureMenu()
         accentItem.target = self
         accentItem.state = model.accentFirstBeat ? .on : .off
+        menu.addItem(timeSignatureItem)
+        menu.addItem(.separator())
         menu.addItem(accentItem)
         item.submenu = menu
         self.accentItem = accentItem
         return item
+    }
+
+    /// Creates a menu with one item per time signature.
+    ///
+    /// Checkmarks are set in `validateMenuItem(_:)` each time the menu opens,
+    /// because the signature can also change from the LCD.
+    ///
+    /// - Returns: A menu whose items select a time signature.
+    private func makeTimeSignatureMenu() -> NSMenu {
+        let menu = NSMenu(title: "Time Signature")
+
+        for signature in TimeSignature.allCases {
+            let item = NSMenuItem(
+                title: signature.title,
+                action: #selector(selectTimeSignature(_:)),
+                keyEquivalent: ""
+            )
+
+            item.target = self
+            item.representedObject = signature.rawValue
+            menu.addItem(item)
+        }
+
+        return menu
+    }
+
+    /// Shows the time signature menu at the pointer with the current signature
+    /// under it, like a pop-up button.
+    func popUpTimeSignatureMenu() {
+        let menu = makeTimeSignatureMenu()
+        let currentItem = menu.items.first { item in
+            item.representedObject as? String == model.timeSignature.rawValue
+        }
+
+        menu.popUp(positioning: currentItem, at: NSEvent.mouseLocation, in: nil)
     }
 
     /// Handles the application menu's Quit command.
@@ -223,10 +267,24 @@ private final class MetronomeMenuController: NSObject {
         NSApplication.shared.unhideAllApplications(nil)
     }
 
-    /// Toggles whether beat one in each four-beat group uses the accented click.
+    /// Toggles whether accented beats use the higher-pitched clicks.
     @objc private func toggleAccentFirstBeat() {
         model.accentFirstBeat.toggle()
         accentItem?.state = model.accentFirstBeat ? .on : .off
+    }
+
+    /// Applies the time signature chosen from the Options menu or the LCD.
+    ///
+    /// - Parameter sender: Menu item whose represented object is the raw value
+    ///   of the chosen `TimeSignature`.
+    @objc private func selectTimeSignature(_ sender: NSMenuItem) {
+        guard let rawValue = sender.representedObject as? String,
+              let signature = TimeSignature(rawValue: rawValue)
+        else {
+            return
+        }
+
+        model.timeSignature = signature
     }
 
     /// Presents a minimal app information dialog with the marketing version and
@@ -243,5 +301,21 @@ private final class MetronomeMenuController: NSObject {
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         alert.runModal()
+    }
+}
+
+extension MetronomeMenuController: NSMenuItemValidation {
+    /// Refreshes time signature checkmarks before a menu is shown, because the
+    /// signature can also change from the LCD.
+    ///
+    /// - Parameter menuItem: Menu item AppKit is about to display.
+    /// - Returns: `true`, because every menu command is always available.
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(selectTimeSignature(_:)) {
+            let isCurrent = menuItem.representedObject as? String == model.timeSignature.rawValue
+            menuItem.state = isCurrent ? .on : .off
+        }
+
+        return true
     }
 }

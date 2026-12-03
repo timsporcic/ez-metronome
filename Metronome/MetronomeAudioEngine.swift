@@ -4,8 +4,8 @@ import AVFoundation
 ///
 /// The engine generates short PCM buffers in memory and schedules them on an
 /// `AVAudioPlayerNode` slightly ahead of playback time. Scheduling ahead keeps
-/// audio timing steady while still allowing tempo and accent changes to be read
-/// between beats from provider closures.
+/// audio timing steady while still allowing tempo, accent, and time signature
+/// changes to be read between beats from provider closures.
 @MainActor
 final class MetronomeAudioEngine {
     /// AVFoundation graph that owns the player node and output path.
@@ -29,8 +29,12 @@ final class MetronomeAudioEngine {
     /// Mono output format shared by all generated buffers.
     private let outputFormat: AVAudioFormat
 
-    /// Higher-pitched click used when the first beat is accented.
+    /// Higher-pitched click used for beat one when accents are enabled.
     private let downbeatBuffer: AVAudioPCMBuffer
+
+    /// Mid-pitched click used for the first beat of each later three-beat
+    /// group in compound time signatures when accents are enabled.
+    private let groupBeatBuffer: AVAudioPCMBuffer
 
     /// Standard click used for unaccented beats.
     private let beatBuffer: AVAudioPCMBuffer
@@ -44,8 +48,12 @@ final class MetronomeAudioEngine {
     /// Absolute player sample time for the next beat to schedule.
     private var nextSampleTime: AVAudioFramePosition?
 
-    /// Zero-based beat count used to determine four-beat downbeats.
-    private var beatIndex = 0
+    /// Zero-based position within the bar of the next beat to schedule.
+    private var beatInBar = 0
+
+    /// Time signature of the bar being scheduled. When the provider returns a
+    /// different signature, the next beat starts a new bar.
+    private var barSignature: TimeSignature?
 
     /// Tracks whether the AVAudioEngine graph has been attached and connected.
     private var isConfigured = false
@@ -54,6 +62,7 @@ final class MetronomeAudioEngine {
     init() {
         outputFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
         downbeatBuffer = Self.makeClickBuffer(frequency: 1_500, format: outputFormat)
+        groupBeatBuffer = Self.makeClickBuffer(frequency: 1_250, format: outputFormat)
         beatBuffer = Self.makeClickBuffer(frequency: 1_000, format: outputFormat)
         silenceBuffer = Self.makeSilenceBuffer(duration: firstBeatDelay, format: outputFormat)
     }
@@ -63,19 +72,24 @@ final class MetronomeAudioEngine {
     /// - Parameters:
     ///   - bpmProvider: Closure that returns the current tempo. It is evaluated
     ///     while scheduling each beat, so tempo changes apply during playback.
-    ///   - accentProvider: Closure that returns whether beat one should use the
-    ///     downbeat buffer.
+    ///   - accentProvider: Closure that returns whether accented beats should
+    ///     use the higher-pitched click buffers.
+    ///   - timeSignatureProvider: Closure that returns the current time
+    ///     signature. A change starts a new bar on the next scheduled beat.
     ///   - onBeat: Main-actor callback invoked when each scheduled beat should
-    ///     be reflected in the UI.
+    ///     be reflected in the UI. It receives the zero-based beat within the
+    ///     bar and the time signature that beat was scheduled in.
     func start(
         bpmProvider: @escaping () -> Int,
         accentProvider: @escaping () -> Bool,
-        onBeat: @escaping () -> Void
+        timeSignatureProvider: @escaping () -> TimeSignature,
+        onBeat: @escaping (Int, TimeSignature) -> Void
     ) {
         configureIfNeeded()
         stopScheduler()
 
-        beatIndex = 0
+        beatInBar = 0
+        barSignature = nil
         nextSampleTime = nil
 
         do {
@@ -90,25 +104,35 @@ final class MetronomeAudioEngine {
         player.scheduleBuffer(silenceBuffer, at: nil, options: [])
         player.play()
 
-        scheduler = Timer.scheduledTimer(withTimeInterval: schedulerInterval, repeats: true) { [weak self] _ in
+        let scheduler = Timer(timeInterval: schedulerInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.schedulePendingBeats(
                     bpmProvider: bpmProvider,
                     accentProvider: accentProvider,
+                    timeSignatureProvider: timeSignatureProvider,
                     onBeat: onBeat
                 )
             }
         }
 
-        scheduler?.tolerance = 0.005
-        schedulePendingBeats(bpmProvider: bpmProvider, accentProvider: accentProvider, onBeat: onBeat)
+        scheduler.tolerance = 0.005
+        // Common modes keep the clicks going while a menu is open.
+        RunLoop.main.add(scheduler, forMode: .common)
+        self.scheduler = scheduler
+        schedulePendingBeats(
+            bpmProvider: bpmProvider,
+            accentProvider: accentProvider,
+            timeSignatureProvider: timeSignatureProvider,
+            onBeat: onBeat
+        )
     }
 
     /// Stops scheduling and playback, then resets scheduler position.
     func stop() {
         stopScheduler()
         nextSampleTime = nil
-        beatIndex = 0
+        beatInBar = 0
+        barSignature = nil
         player.stop()
     }
 
@@ -130,17 +154,20 @@ final class MetronomeAudioEngine {
     /// Schedules all beats needed to fill the current look-ahead window.
     ///
     /// The player node accepts absolute sample times. This method translates the
-    /// current BPM into sample intervals, picks the correct click buffer, and
-    /// schedules a matching UI pulse for the same future offset.
+    /// current BPM into sample intervals, picks the click buffer for the beat's
+    /// position in the bar, and schedules a matching UI pulse for the same
+    /// future offset.
     ///
     /// - Parameters:
     ///   - bpmProvider: Supplies the latest tempo value.
     ///   - accentProvider: Supplies the latest accent option.
-    ///   - onBeat: Main-actor callback for the visual beat pulse.
+    ///   - timeSignatureProvider: Supplies the latest time signature.
+    ///   - onBeat: Main-actor callback for the visual beat position.
     private func schedulePendingBeats(
         bpmProvider: () -> Int,
         accentProvider: () -> Bool,
-        onBeat: @escaping () -> Void
+        timeSignatureProvider: () -> TimeSignature,
+        onBeat: @escaping (Int, TimeSignature) -> Void
     ) {
         guard player.isPlaying,
               let renderTime = player.lastRenderTime,
@@ -157,22 +184,40 @@ final class MetronomeAudioEngine {
         }
 
         while let scheduledSample = nextSampleTime, scheduledSample < currentSample + lookAheadSamples {
-            let isDownbeat = accentProvider() && beatIndex % 4 == 0
-            let buffer = isDownbeat ? downbeatBuffer : beatBuffer
+            let signature = timeSignatureProvider()
+            if signature != barSignature {
+                barSignature = signature
+                beatInBar = 0
+            }
+
+            let beat = beatInBar
+            let accent = accentProvider() ? signature.accent(forBeat: beat) : .regular
             let when = AVAudioTime(sampleTime: scheduledSample, atRate: sampleRate)
 
-            player.scheduleBuffer(buffer, at: when, options: [])
+            player.scheduleBuffer(clickBuffer(for: accent), at: when, options: [])
 
             let pulseDelay = max(0, Double(scheduledSample - currentSample) / sampleRate)
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: UInt64(pulseDelay * 1_000_000_000))
-                onBeat()
+                onBeat(beat, signature)
             }
 
             let clampedBPM = min(Design.maxBPM, max(Design.minBPM, bpmProvider()))
             let intervalSamples = AVAudioFramePosition((60.0 / Double(clampedBPM)) * sampleRate)
             nextSampleTime = scheduledSample + intervalSamples
-            beatIndex += 1
+            beatInBar = (beat + 1) % signature.beatsPerBar
+        }
+    }
+
+    /// Returns the click buffer for a beat's accent level.
+    ///
+    /// - Parameter accent: Accent level of the beat being scheduled.
+    /// - Returns: The downbeat, group, or standard click buffer.
+    private func clickBuffer(for accent: BeatAccent) -> AVAudioPCMBuffer {
+        switch accent {
+        case .downbeat: downbeatBuffer
+        case .groupStart: groupBeatBuffer
+        case .regular: beatBuffer
         }
     }
 

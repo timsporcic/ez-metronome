@@ -4,10 +4,10 @@ import Foundation
 /// Main-actor state model for the metronome UI and audio engine.
 ///
 /// `MetronomeModel` is the single source of truth for user-editable tempo,
-/// play/stop state, transient beat animation state, and the accent option. The
-/// SwiftUI view observes this object, while the audio engine reads values
-/// through provider closures so tempo and accent changes take effect while
-/// playback is running.
+/// time signature, play/stop state, the current beat position, and the accent
+/// option. The SwiftUI view observes this object, while the audio engine reads
+/// values through provider closures so tempo, time signature, and accent changes
+/// take effect while playback is running.
 @MainActor
 final class MetronomeModel: ObservableObject {
     /// Current tempo in beats per minute.
@@ -27,25 +27,31 @@ final class MetronomeModel: ObservableObject {
     /// Indicates whether the metronome is actively scheduling audio clicks.
     @Published private(set) var isRunning = false
 
-    /// Short-lived UI pulse flipped on each scheduled beat.
+    /// Time signature that groups clicks into bars.
     ///
-    /// `ContentView` uses this to light the display dot. It resets shortly after
-    /// each beat in `flashBeat()`.
-    @Published private(set) var beatPulse = false
+    /// Each click is one beat of the signature, so x/8 signatures click on
+    /// every eighth note. Changing it while running starts a new bar on the
+    /// next click.
+    @Published var timeSignature: TimeSignature = .fourFour {
+        didSet {
+            if timeSignature != oldValue {
+                currentBeat = nil
+            }
+        }
+    }
 
-    /// Controls whether the first beat of each four-beat group uses the higher
-    /// pitched downbeat click.
+    /// Zero-based position of the latest click within the bar, or `nil` while
+    /// stopped and until the first click in the current time signature.
+    ///
+    /// `ContentView` lights the matching dot in the LCD beat row.
+    @Published private(set) var currentBeat: Int?
+
+    /// Controls whether accented beats use higher-pitched clicks: beat one of
+    /// every bar, plus the start of each three-beat group in 6/8, 9/8, and 12/8.
     @Published var accentFirstBeat = true
 
     /// Audio scheduler responsible for generating and playing click buffers.
     private let audioEngine = MetronomeAudioEngine()
-
-    /// Task that clears `beatPulse` after the visible flash duration.
-    private var pulseResetTask: Task<Void, Never>?
-
-    deinit {
-        pulseResetTask?.cancel()
-    }
 
     /// Raises the tempo by one BPM, respecting the configured maximum.
     func incrementBPM() {
@@ -71,47 +77,44 @@ final class MetronomeModel: ObservableObject {
 
     /// Starts the metronome and begins scheduling clicks.
     ///
-    /// The engine receives closures instead of fixed values so BPM and accent
-    /// changes are picked up between scheduled beats without restarting audio.
+    /// The engine receives closures instead of fixed values so BPM, time
+    /// signature, and accent changes are picked up between scheduled beats
+    /// without restarting audio.
     func start() {
         guard !isRunning else { return }
 
         isRunning = true
-        beatPulse = false
+        currentBeat = nil
 
         audioEngine.start(
             bpmProvider: { [weak self] in self?.bpm ?? 120 },
             accentProvider: { [weak self] in self?.accentFirstBeat ?? true },
-            onBeat: { [weak self] in self?.flashBeat() }
+            timeSignatureProvider: { [weak self] in self?.timeSignature ?? .fourFour },
+            onBeat: { [weak self] beat, signature in self?.showBeat(beat, in: signature) }
         )
     }
 
-    /// Stops playback, cancels pending UI pulse reset work, and clears the
-    /// visible beat indicator.
+    /// Stops playback and clears the lit beat dot.
     func stop() {
         guard isRunning else { return }
 
         isRunning = false
         audioEngine.stop()
-        pulseResetTask?.cancel()
-        pulseResetTask = nil
-        beatPulse = false
+        currentBeat = nil
     }
 
-    /// Turns on the visible beat pulse briefly for the current beat.
+    /// Moves the lit LCD dot to the beat that is sounding now.
     ///
-    /// A new beat cancels the previous reset task so fast tempos do not leave
-    /// older tasks racing to turn the pulse off.
-    private func flashBeat() {
-        guard isRunning else { return }
+    /// Beats scheduled before a time signature change are ignored, so the dot
+    /// never lands on a position from the previous signature.
+    ///
+    /// - Parameters:
+    ///   - beat: Zero-based beat position within the bar.
+    ///   - signature: Time signature the beat was scheduled in.
+    private func showBeat(_ beat: Int, in signature: TimeSignature) {
+        guard isRunning, signature == timeSignature else { return }
 
-        beatPulse = true
-        pulseResetTask?.cancel()
-        pulseResetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 80_000_000)
-            guard !Task.isCancelled else { return }
-            self?.beatPulse = false
-        }
+        currentBeat = beat
     }
 
     /// Clamps a tempo to the supported BPM range.
